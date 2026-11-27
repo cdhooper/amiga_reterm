@@ -373,6 +373,12 @@ Press a letter to choose. reterm then sends the program exactly the message
 the Amiga would on a mouse click. If no window is found, ^C is passed to the
 program as a break, as usual.
 
+reterm also looks for such a window on its own when the program has been
+quiet: 2 seconds, 10 seconds, and 1 minute after its last output or your
+last keystroke, then every minute. If one is found, the same prompt is shown as if you had pressed ^C.
+If you cancel the prompt, reterm stops looking until you type something or
+the program prints output.
+
 The list contains:
 
 - **Title bar gadgets** first: Close (if the program accepts it), Depth, and
@@ -408,7 +414,8 @@ window which is blocked by a requester or which isn't accepting input, as
 the Amiga itself would. If the program prints output while the prompt is
 shown, the prompt is canceled with `Cancel (program output).`
 
-Use `-r <ascii>` to choose a different key, or `-R` to turn this off.
+Use `-r <ascii>` to choose a different key, or `-R` to turn this off
+(including the automatic check when the program is quiet).
 
 ## Software Failure requesters
 

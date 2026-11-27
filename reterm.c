@@ -191,12 +191,14 @@ typedef struct {
     struct MsgPort     *reader_msgport;
     struct MsgPort     *reader_timer_msgport;
     struct MsgPort     *xterm_timer_msgport;
+    struct MsgPort     *idle_timer_msgport;
     struct MsgPort     *app_cons_msgport;  // for client app to do console I/O
     struct MsgPort     *child_rtask_mp;
     struct MsgPort     *child_wtask_mp;
     struct MsgPort     *child_stask_mp;
     struct Task        *reader_task;
     struct timerequest *xterm_timer_request;
+    struct timerequest *idle_timer_request;  // Program output idle poll
     struct Window      *fake_window;
     termtype_t          term_type;
     LONG   debug_mode;
@@ -222,6 +224,7 @@ typedef struct {
     ULONG  reader_wake_signal;
     ULONG  reader_timer_signal;
     ULONG  xterm_timer_signal;
+    ULONG  idle_timer_signal;
     ULONG  tcp_read_signal;
     ULONG  requester_abort_key;   // Introducer key for requester abort prompt
     UBYTE  unproc_buf[32];        // Unprocessed xterm/user input
@@ -268,6 +271,9 @@ typedef struct {
     BOOL   xterm_request_pending; // App asked for cursor pos / screen size
     struct DosPacket *size_wait_pkt;  // ACTION_DISK_INFO awaiting window size
     struct DateStamp  size_wait_ds;   // When the window size was requested
+    struct DateStamp  output_ds;      // Last program output or user input
+    ULONG  idle_polls;            // Window polls since output_ds
+    BOOL   idle_paused;           // Prompt canceled: no polls until input
     BOOL   fake_xterm_reply;      // Reply immediately with fake position / size
     BOOL   tab_match_pre_only;    // Tab match only before cursor
     BOOL   tab_have_post_chars;   // Tab name completion is matching post chars
@@ -1713,6 +1719,8 @@ wk_buf_emit(glob_t *glob, wk_buf_t *wb)
 
 static void xterm_esc_timer_start(glob_t *glob);
 static void xterm_timer_cancel(glob_t *glob);
+static void idle_activity(glob_t *glob);
+static void idle_pause(glob_t *glob);
 
 static void
 wk_reset(glob_t *glob)
@@ -3000,6 +3008,7 @@ wk_cancel(glob_t *glob)
     else
         xterm_console_emit(glob, (UBYTE *) "Canceled.\r\n", 11);
     wk_reset(glob);
+    idle_pause(glob);  // The user is aware of the window
 }
 
 /*
@@ -4525,6 +4534,8 @@ process_pkt:
                                        "Cancel (program output).\r\n", 26);
                     wk_reset(glob);
                 }
+                if (Pkt->dp_Arg3 > 0)
+                    idle_activity(glob);
                 glob->child_wtask_mp = Pkt->dp_Port;
 #ifdef DEBUG
                 if (glob->debug_mode == 2) {
@@ -6908,6 +6919,168 @@ xterm_timer_cancel(glob_t *glob)
     }
 }
 
+/*
+ * Idle window poll
+ *
+ * When the program writes no output for a while, it may be waiting on a
+ * requester or window which the user can not see. The program's windows
+ * are then polled as when the requester abort key (^C) is pressed, and if
+ * one is found, the window control prompt is shown. Polls happen 2 seconds,
+ * 10 seconds, and 1 minute after the last program output or user input
+ * (such as answering a requester, after which the program may immediately
+ * open another), then every minute.
+ */
+static LONG
+idle_poll_ticks(ULONG polls)
+{
+    switch (polls) {
+        case 0:
+            return (2 * TICKS_PER_SECOND);
+        case 1:
+            return (10 * TICKS_PER_SECOND);
+        default:
+            return ((LONG) (polls - 1) * 60 * TICKS_PER_SECOND);
+    }
+}
+
+/* idle_timer_start() starts the idle timer to expire after ticks */
+static void
+idle_timer_start(glob_t *glob, LONG ticks)
+{
+    struct timerequest *t_req;
+
+    if ((glob->idle_timer_request != NULL) ||
+        (glob->idle_timer_msgport == NULL))
+        return;
+    if (ticks < 1)
+        ticks = 1;
+    SetSignal(0, glob->idle_timer_signal);  // Clear previous signal
+    t_req = CreateIORequest(glob->idle_timer_msgport,
+                            sizeof (struct timerequest));
+    if (t_req == NULL)
+        return;
+    if (OpenDevice(TIMERNAME, UNIT_VBLANK, &t_req->tr_node, 0) != 0) {
+        warnx("timer.device VBLANK failed");
+        DeleteIORequest(t_req);
+        return;
+    }
+    t_req->tr_node.io_Command = TR_ADDREQUEST;
+    t_req->tr_time.tv_secs    = ticks / TICKS_PER_SECOND;
+    t_req->tr_time.tv_micro   = (ticks % TICKS_PER_SECOND) *
+                                (1000000 / TICKS_PER_SECOND);
+    SendIO(&t_req->tr_node);
+    glob->idle_timer_request = t_req;
+}
+
+static void
+idle_timer_cancel(glob_t *glob)
+{
+    if (glob->idle_timer_request != NULL) {
+        timer_cancel(glob->idle_timer_request);
+        glob->idle_timer_request = NULL;
+    }
+}
+
+/* idle_restart() restarts the poll schedule from the first poll */
+static void
+idle_restart(glob_t *glob)
+{
+    DateStamp(&glob->output_ds);
+    glob->idle_polls  = 0;
+    glob->idle_paused = FALSE;
+    idle_timer_cancel(glob);
+    idle_timer_start(glob, idle_poll_ticks(0));
+}
+
+/*
+ * idle_pause() stops polling after the user cancels the window control
+ * prompt. Polling restarts at the next user input or program output.
+ */
+static void
+idle_pause(glob_t *glob)
+{
+    glob->idle_paused = TRUE;
+    idle_timer_cancel(glob);
+}
+
+/*
+ * idle_activity() records program output or user input. The running timer
+ * is left alone unless a poll has happened (or polling is paused), as it
+ * then expires later than the first poll is now due. Otherwise, it
+ * reschedules when it expires.
+ */
+static void
+idle_activity(glob_t *glob)
+{
+    if ((glob->idle_polls != 0) || glob->idle_paused)
+        idle_restart(glob);
+    else
+        DateStamp(&glob->output_ds);
+}
+
+/*
+ * idle_window_poll() shows the window control prompt, as if the requester
+ * abort key were pressed, if the program has a window open. It is not
+ * shown while the user is busy at the prompt, typing a command line, or
+ * entering an escape sequence.
+ */
+static void
+idle_window_poll(glob_t *glob)
+{
+    struct Task   *task;
+    struct Window *window;
+    ULONG          ilock;
+    int            pass;
+    int            count;
+
+    if ((glob->requester_abort_key > 0xff) ||  // Disabled by -R
+        glob->requester_abort_active || glob->stopping ||
+        (glob->cmdline_len != 0) || (glob->xta_mode != XT_MODE_NONE) ||
+        (glob->child_process_alive == FALSE))
+        return;
+    task = (struct Task *) get_recent_process(glob);
+    if (is_valid_task(task) == FALSE)
+        return;
+    ilock  = LockIBase(0);
+    window = wk_find_window(glob, task, &pass, &count);
+    UnlockIBase(ilock);
+    if (window == NULL)
+        return;  // Nothing to show (task_window_kill() will look again)
+    if (glob->atx_last_ch != '\n') {
+        /* Program output ended mid-line: start the prompt on a new line */
+        glob->atx_last_ch = '\n';
+        xterm_console_emit(glob, (UBYTE *) "\r\n", 2);
+    }
+    (void) task_window_kill(glob, (UBYTE) glob->requester_abort_key);
+}
+
+/* idle_timer_occurred() handles idle timer expiry and polls if due */
+static void
+idle_timer_occurred(glob_t *glob)
+{
+    struct timerequest *t_req;
+    LONG                idle;
+
+    t_req = (struct timerequest *) GetMsg(glob->idle_timer_msgport);
+    if (t_req == NULL)
+        return;
+    CloseDevice(&t_req->tr_node);
+    DeleteIORequest(t_req);
+    glob->idle_timer_request = NULL;
+    if (glob->idle_paused)
+        return;  // Not restarted until user input or program output
+
+    idle = ticks_since(&glob->output_ds);
+    if (idle >= idle_poll_ticks(glob->idle_polls)) {
+        idle_window_poll(glob);
+        /* If the timer was late, skip polls which are already overdue */
+        do {
+            glob->idle_polls++;
+        } while (idle >= idle_poll_ticks(glob->idle_polls));
+    }
+    idle_timer_start(glob, idle_poll_ticks(glob->idle_polls) - idle);
+}
+
 static BOOL
 xterm_timer_occurred(glob_t *glob)
 {
@@ -6962,6 +7135,13 @@ reader_process_xterm_to_amiga(glob_t *glob)
         cmd = glob->unproc_buf[glob->unproc_spos++];
         if (glob->unproc_spos == sizeof (glob->unproc_buf))
             glob->unproc_spos = 0;
+
+        /*
+         * User input restarts the poll schedule, including after the window
+         * control prompt was canceled. (A key which cancels the prompt
+         * pauses polling after this.)
+         */
+        idle_activity(glob);
 
         switch (glob->xta_mode) {
             case XT_MODE_NONE: {
@@ -7553,10 +7733,12 @@ reader_thread(register char *arg, register long len)
     ULONG app_cons_sigmask;
     ULONG timer_sigmask;
     ULONG xterm_timer_sigmask;
+    ULONG idle_timer_sigmask;
     ULONG all_sigmask;
     struct MsgPort *reply_mp;
     struct MsgPort *timer_mp;
     struct MsgPort *xterm_timer_mp;
+    struct MsgPort *idle_timer_mp;
     struct Library *SocketBase = NULL;
     struct Task    *task;
     glob_t         *glob;
@@ -7639,10 +7821,12 @@ reader_thread(register char *arg, register long len)
     glob->reader_msgport       = reply_mp       = CreateMsgPort();
     glob->reader_timer_msgport = timer_mp       = CreateMsgPort();
     glob->xterm_timer_msgport  = xterm_timer_mp = CreateMsgPort();
+    glob->idle_timer_msgport   = idle_timer_mp  = CreateMsgPort();
 
     if ((reply_mp == NULL) ||
         (timer_mp == NULL) ||
         (xterm_timer_mp == NULL) ||
+        (idle_timer_mp == NULL) ||
         (glob->app_cons_msgport == NULL)) {
         warnx("Failed to create Message Port");
         goto fail_exit;
@@ -7704,11 +7888,14 @@ reader_thread(register char *arg, register long len)
     glob->console_ready       = TRUE;  // Runner may now use the console port
     timer_sigmask             = (1 << timer_mp->mp_SigBit);
     xterm_timer_sigmask       = (1 << xterm_timer_mp->mp_SigBit);
+    idle_timer_sigmask        = (1 << idle_timer_mp->mp_SigBit);
     app_cons_sigmask          = (1 << glob->app_cons_msgport->mp_SigBit);
     glob->reader_timer_signal = timer_sigmask;
     glob->xterm_timer_signal  = xterm_timer_sigmask;
+    glob->idle_timer_signal   = idle_timer_sigmask;
 
     all_sigmask = reader_sigmask | timer_sigmask | xterm_timer_sigmask |
+                  idle_timer_sigmask |
                   glob->reader_wake_signal | glob->tcp_read_signal |
                   app_cons_sigmask |
                   SIGBREAKF_CTRL_E | SIGBREAKF_CTRL_F;
@@ -7738,6 +7925,10 @@ return (0);
     }
     get_con_unit(glob);
 
+    DateStamp(&glob->output_ds);
+    glob->idle_polls = 0;
+    idle_timer_start(glob, idle_poll_ticks(0));
+
     int qtt_count = 20;
     if (glob->support_telnet == FALSE)
         qtt_count = 6;
@@ -7752,6 +7943,7 @@ return (0);
          * 6. Handle arrived console messages from application
          * 7. Handle pending ACTION_READ or ACTION_WAIT_CHAR
          * 8. Handle timer messages (ACTION_READ or ACTION_WAIT_CHAR timeouts)
+         * 9. Poll for program windows when there is no program output
          */
         ULONG signals;
 #if 0
@@ -7807,6 +7999,12 @@ break;
         /* 8. Handle timer messages: ACTION_READ or ACTION_WAIT_CHAR timeouts */
         if (signals & timer_sigmask)
             reader_handle_timeouts(glob);
+
+        /* 9. Poll for program windows when there is no program output */
+        if ((signals & idle_timer_sigmask) && (qtt_count == 0))
+            idle_timer_occurred(glob);
+        else if (signals & idle_timer_sigmask)
+            Signal(glob->reader_task, idle_timer_sigmask);  // Retry later
     }
 
     /*
@@ -7917,6 +8115,7 @@ break;
     }
 
     xterm_timer_cancel(glob);
+    idle_timer_cancel(glob);
 
     DPRINT2("reader stopping");
     size_wait_finish(glob);  // Do not leave the program waiting
@@ -7969,6 +8168,11 @@ fail_exit:
         DeleteMsgPort(timer_mp);
     if (xterm_timer_mp != NULL)
         DeleteMsgPort(xterm_timer_mp);
+    if (idle_timer_mp != NULL) {
+        idle_timer_cancel(glob);  // In case of fail_exit
+        DeleteMsgPort(idle_timer_mp);
+    }
+    glob->idle_timer_msgport = NULL;
     if (glob->wk_reply_mp != NULL) {
         if (task_window_collect(glob, 2 * TICKS_PER_SECOND) == 0) {
             DeleteMsgPort(glob->wk_reply_mp);
