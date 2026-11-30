@@ -150,6 +150,15 @@ BOOL __check_abort_enabled = 0;     // Disable clib2 ^C break handling
  */
 static volatile BOOL reterm_exiting = FALSE;
 
+/*
+ * reterm_net_break is set by a session reader thread when it receives a
+ * break. Nothing in reterm sends a break to a reader thread; the network
+ * stack's NetShutdown command does (it breaks every task which has
+ * bsdsocket.library open). The main thread uses this to tell a network
+ * shutdown apart from a user break.
+ */
+static volatile BOOL reterm_net_break = FALSE;
+
 /* ticks_since() returns the number of ticks (1/50 s) since the DateStamp */
 static LONG
 ticks_since(const struct DateStamp *start)
@@ -1221,7 +1230,7 @@ tcp_wait_writable(glob_t *glob)
     while (glob->stopping == FALSE) {
         fd_set         wrset;
         struct timeval tv;
-        ULONG          signals = glob->reader_wake_signal;
+        ULONG          signals = glob->reader_wake_signal | SIGBREAKF_CTRL_C;
         LONG           rc;
 
         FD_ZERO(&wrset);
@@ -1229,6 +1238,12 @@ tcp_wait_writable(glob_t *glob)
         tv.tv_sec  = 1;
         tv.tv_usec = 0;
         rc = WaitSelect(sock + 1, NULL, &wrset, NULL, &tv, &signals);
+        if ((rc >= 0) && (signals & SIGBREAKF_CTRL_C)) {
+            /* Network is shutting down (see reader_net_break()) */
+            reterm_net_break = TRUE;
+            glob->stopping = TRUE;
+            break;
+        }
         if (rc < 0) {
             if (Errno() == EINTR)
                 continue;
@@ -7899,6 +7914,8 @@ reader_thread(register char *arg, register long len)
                   glob->reader_wake_signal | glob->tcp_read_signal |
                   app_cons_sigmask |
                   SIGBREAKF_CTRL_E | SIGBREAKF_CTRL_F;
+    if (glob->tcp_port != 0)
+        all_sigmask |= SIGBREAKF_CTRL_C;  // Network shutdown
     /* Kick off telnet negotiations */
     if (glob->support_telnet && !glob->did_telnet_linemode) {
         const UBYTE tbuf[] = {TELNET_IAC, TELNET_DO, TELNET_OP_LINEMODE};
@@ -7963,6 +7980,18 @@ break;
         else
             signals = Wait(all_sigmask);
 
+        if (signals & SIGBREAKF_CTRL_C) {
+            /*
+             * The network is shutting down (NetShutdown breaks every task
+             * which has bsdsocket.library open). The connection is lost,
+             * so end the session as if the remote had disconnected.
+             */
+            DPRINT1("reader: network shutdown");
+            reterm_net_break = TRUE;
+            glob->stopping = TRUE;
+            break;
+        }
+
         /* 4. Handle arrived read packet */
         if (signals & reader_sigmask)
             reader_handle_arrived_read(glob, reply_mp);
@@ -8016,6 +8045,20 @@ break;
      * is still using the console after the grace period, the session
      * detaches from it (see below).
      */
+    if (SocketBase != NULL) {
+        /*
+         * The connection is no longer used. Release it and the library now,
+         * as a network shutdown waits for all bsdsocket.library users to
+         * close the library, and the wait below may take some time.
+         */
+        if (glob->tcp_socket_reader >= 0)
+            CloseSocket(glob->tcp_socket_reader);
+        glob->tcp_socket_reader = -1;
+        glob->socketbase_reader = NULL;
+        CloseLibrary(SocketBase);
+        SocketBase = NULL;
+    }
+
     if (glob->child_process_alive && session_app_active(glob)) {
         /* Not already closing its console (where ACTION_END stops) */
         signal_child(glob, SIGBREAKF_CTRL_C | SIGBREAKF_CTRL_D);
@@ -8702,6 +8745,153 @@ readers_alive(glob_t *glob_p)
     return (FALSE);
 }
 
+/*
+ * tcp_listen_start() opens bsdsocket.library (if not already open) and
+ *                    creates the TCP socket which listens for connections.
+ *                    It returns FALSE on failure, with a warning unless
+ *                    quiet is set. On failure, the library is left open.
+ */
+static BOOL
+tcp_listen_start(glob_t *glob, struct Library **sbp, int listen_count,
+                 BOOL quiet)
+{
+    struct Library     *SocketBase = *sbp;
+    struct sockaddr_in  addr;
+    LONG                master_sock;
+    int                 reuse = 1;
+
+    if (SocketBase == NULL) {
+        SocketBase = OpenLibrary("bsdsocket.library", 3);
+        if (SocketBase == NULL) {
+            if (!quiet)
+                warnx("Failed to open %s", "bsdsocket.library");
+            return (FALSE);
+        }
+        *sbp = SocketBase;
+    }
+    master_sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (master_sock < 0) {
+        if (!quiet)
+            warnx("socket create failed");
+        return (FALSE);
+    }
+    glob->tcp_socket_master = master_sock;
+    if (setsockopt(master_sock, SOL_SOCKET, SO_REUSEADDR,
+                  &reuse, sizeof (int)) < 0) {
+        if (!quiet)
+            printf("setsockopt(reuse) failed\n");
+    }
+
+    addr.sin_port        = glob->tcp_port;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_family      = AF_INET;
+    addr.sin_len         = sizeof (addr);
+
+    if (bind(master_sock, (struct sockaddr *) &addr, sizeof (addr)) < 0) {
+        if (!quiet)
+            warnx("bind to port %d failed: %d", glob->tcp_port, Errno());
+        return (FALSE);
+    }
+    if (listen(master_sock, listen_count) < 0) {
+        if (!quiet)
+            warnx("listen on port %d failed: %d", glob->tcp_port, Errno());
+        return (FALSE);
+    }
+    return (TRUE);
+}
+
+/*
+ * tcp_listen_stop() closes the listening TCP socket and bsdsocket.library.
+ */
+static void
+tcp_listen_stop(glob_t *glob, struct Library **sbp)
+{
+    struct Library *SocketBase = *sbp;
+
+    if (SocketBase == NULL)
+        return;
+    if (glob->tcp_socket_master >= 0) {
+        shutdown(glob->tcp_socket_master, 2);  // SHUT_RDWR
+        CloseSocket(glob->tcp_socket_master);
+        glob->tcp_socket_master = -1;
+    }
+    CloseLibrary(SocketBase);
+    *sbp = NULL;
+}
+
+/*
+ * bsdsocket_in_memory() returns TRUE if bsdsocket.library is loaded. When
+ *                       the network is shut down, the library is expunged.
+ *                       This check (unlike OpenLibrary()) does not start
+ *                       the network stack.
+ */
+static BOOL
+bsdsocket_in_memory(void)
+{
+    struct Node *node;
+
+    Forbid();
+    node = FindName(&((struct ExecBase *) SysBase)->LibList,
+                    "bsdsocket.library");
+    Permit();
+    return (node != NULL);
+}
+
+/*
+ * net_shutdown_check() is called when the main thread receives a break
+ *                      in TCP daemon mode. Both a user break and the
+ *                      network stack's NetShutdown command send a break.
+ *                      NetShutdown also breaks every session reader thread,
+ *                      and waits for all users of bsdsocket.library to close
+ *                      it before expunging the library. So the listening
+ *                      socket and library are closed here, and then this
+ *                      function waits a short time to see whether either
+ *                      happens. It returns TRUE if the network is shutting
+ *                      down, in which case the library remains closed.
+ *                      Otherwise, the break is restored for
+ *                      handle_signals() to process as a user break.
+ */
+static BOOL
+net_shutdown_check(glob_t *glob, struct Library **sbp)
+{
+    struct DateStamp ds;
+
+    if ((SetSignal(0, 0) & SIGBREAKF_CTRL_C) == 0)
+        return (FALSE);
+    SetSignal(0, SIGBREAKF_CTRL_C);
+
+    tcp_listen_stop(glob, sbp);
+    DateStamp(&ds);
+    while (ticks_since(&ds) < 5 * TICKS_PER_SECOND) {
+        if (reterm_net_break || !bsdsocket_in_memory())
+            return (TRUE);
+        if (SetSignal(0, 0) & SIGBREAKF_CTRL_C)
+            break;  // Another break: the user wants reterm to stop
+        Delay(2);
+    }
+    SetSignal(SIGBREAKF_CTRL_C, SIGBREAKF_CTRL_C);
+    return (FALSE);
+}
+
+/*
+ * check_net_shutdown() returns TRUE if a break received by the main thread
+ *                      in TCP daemon mode was due to the network shutting
+ *                      down. reterm should then wait for the network to
+ *                      come back rather than exit.
+ */
+static BOOL
+check_net_shutdown(glob_t *glob, struct Library **sbp, int daemon_count)
+{
+    if ((glob->tcp_port == 0) || (daemon_count == 0) || glob->stopping ||
+        (*sbp == NULL))
+        return (FALSE);
+    if (net_shutdown_check(glob, sbp) == FALSE)
+        return (FALSE);  // User break (listening socket is now closed)
+    reterm_net_break = FALSE;
+    warnx("**Network shut down; reterm waiting for network**");
+    return (TRUE);
+}
+
 static void
 handle_signals(glob_t *glob)
 {
@@ -8750,6 +8940,7 @@ main(int argc, char *argv[])
     int             accept_fail_count = 0;
     BOOL            device_mode   = FALSE;  // First argument is a device
     BOOL            open_warned   = FALSE;  // Reported device open failure
+    BOOL            net_down      = FALSE;  // Waiting for network to restart
     LONG            attach_cli    = 0;
     int             arg;
 
@@ -8988,42 +9179,9 @@ handle_capture:
             printf("Attached to CLI %ld\n", (long) attach_cli);
     }
 
-    LONG master_sock = -1;
     if (glob->tcp_port != 0) {
-        struct sockaddr_in addr;
-        int    listen_count = daemon_count;
-        int    reuse = 1;
-        if (SocketBase == NULL) {
-            SocketBase = OpenLibrary("bsdsocket.library", 3);
-            if (SocketBase == NULL) {
-                warnx("Failed to open %s", "bsdsocket.library");
-                goto fail_exit;
-            }
-        }
-        master_sock = socket(AF_INET, SOCK_STREAM, 0);
-        if (master_sock < 0) {
-            warnx("socket create failed");
+        if (tcp_listen_start(glob, &SocketBase, daemon_count, FALSE) == FALSE)
             goto fail_exit;
-        }
-        glob->tcp_socket_master = master_sock;
-        if (setsockopt(master_sock, SOL_SOCKET, SO_REUSEADDR,
-                      &reuse, sizeof (int)) < 0) {
-            printf("setsockopt(reuse) failed\n");
-        }
-
-        addr.sin_port        = glob->tcp_port;
-        addr.sin_addr.s_addr = htonl(INADDR_ANY);
-        addr.sin_family      = AF_INET;
-        addr.sin_len         = sizeof (addr);
-
-        if (bind(master_sock, (struct sockaddr *) &addr, sizeof (addr)) < 0) {
-            warnx("bind to port %d failed: %d", glob->tcp_port, Errno());
-            goto fail_exit;
-        }
-        if (listen(master_sock, listen_count) < 0) {
-            warnx("listen on port %d failed: %d", glob->tcp_port, Errno());
-            goto fail_exit;
-        }
     }
 
     if (daemon_count == 0)
@@ -9034,10 +9192,29 @@ handle_capture:
             /* All daemons in service */
             Delay(5);
             goto no_task_to_run;
+        } else if (net_down) {
+            /*
+             * The network was shut down. Wait for it to be started again
+             * (bsdsocket.library is loaded), and then resume listening.
+             * OpenLibrary() is not used to check, as that would itself
+             * start the network stack.
+             */
+            Delay(50);
+            if (bsdsocket_in_memory() &&
+                tcp_listen_start(glob, &SocketBase, daemon_count, TRUE)) {
+                net_down = FALSE;
+                accept_fail_count = 0;
+                warnx("**Network is up; reterm resumed listening on port %d**",
+                      glob->tcp_port);
+            } else {
+                tcp_listen_stop(glob, &SocketBase);
+            }
+            goto no_task_to_run;
         } else if (glob->tcp_port != 0) {
             struct sockaddr_in addr;
             socklen_t len = sizeof (addr);
             LONG sock;
+            LONG master_sock = glob->tcp_socket_master;
 
             /*
              * Wait for a connection with a timeout, rather than blocking in
@@ -9071,10 +9248,16 @@ handle_capture:
                     }
                 }
                 current_count = handle_task_end(glob, FALSE, quiet);
+                if (check_net_shutdown(glob, &SocketBase, daemon_count)) {
+                    net_down = TRUE;
+                    break;
+                }
                 handle_signals(glob);
                 if (glob->stopping)
                     break;
             }
+            if (net_down)
+                goto no_task_to_run;
             if (glob->stopping || (accept_fail_count >= 10))
                 break;
 
@@ -9150,6 +9333,8 @@ handle_capture:
             break;
 no_task_to_run:
         current_count = handle_task_end(glob, FALSE, quiet);
+        if (!net_down && check_net_shutdown(glob, &SocketBase, daemon_count))
+            net_down = TRUE;
         handle_signals(glob);
         if (glob->stopping)
             break;
@@ -9205,11 +9390,9 @@ no_task_to_run:
     /* De-init is done in reverse order from above init */
 fail_exit:
 
-    if (glob->tcp_socket_master >= 0) {
-        shutdown(glob->tcp_socket_master, 2);  // SHUT_RDWR
-        Delay(10);  // Allow time to shut down
-        CloseSocket(glob->tcp_socket_master);
-    }
+    if (glob->tcp_socket_master >= 0)
+        Delay(10);  // Allow time for connections to shut down
+    tcp_listen_stop(glob, &SocketBase);
     if (glob->capture_AFH != 0)
         Close(glob->capture_AFH);
     if (glob->capture_XFH != 0)
@@ -9227,10 +9410,6 @@ fail_exit:
     if (GfxBase != NULL) {
         CloseLibrary((struct Library *) GfxBase);
         GfxBase = NULL;
-    }
-    if (SocketBase != NULL) {
-        CloseLibrary(SocketBase);
-        SocketBase = NULL;
     }
 
     warnx("Exit reterm\r");

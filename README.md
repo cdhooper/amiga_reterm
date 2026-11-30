@@ -479,6 +479,20 @@ Waiting for these programs to exit; break again to force reterm exit
 A second break forces reterm to exit. Programs still using a reterm console
 are then left waiting, and can be found with `reterm -a`.
 
+In daemon mode, reterm keeps running when the network is shut down (for
+example, with Roadshow's `NetShutdown`). Sessions end as if their connections
+had dropped, and reterm waits for the network to be started again
+(`AddNetInterface`), and then resumes accepting connections:
+
+```
+**Network shut down; reterm waiting for network**
+**Network is up; reterm resumed listening on port 23**
+```
+
+Because a network shutdown also arrives as a break, reterm takes a few
+seconds to decide that a break with no sessions open came from the user
+before it stops.
+
 ## Capture and debugging
 
 `-c <file>` captures what the program reads and writes; `-C <file>` captures
