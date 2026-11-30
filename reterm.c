@@ -23,6 +23,8 @@
 #include <intuition/intuition.h>
 #include <intuition/intuitionbase.h>
 #include <intuition/gadgetclass.h>
+#include <intuition/screens.h>
+#include <graphics/modeid.h>
 #include <graphics/gfxbase.h>
 #include <graphics/text.h>
 #include <graphics/layers.h>
@@ -607,11 +609,12 @@ get_recent_process(glob_t *glob)
  * it. The flags are tested and set under Forbid(), as the two may be in
  * different reterm processes.
  */
+static void fake_window_close(glob_t *glob);
+
 static void
 free_kept_glob(glob_t *glob)
 {
-    if (glob->fake_window != NULL)
-        CloseWindow(glob->fake_window);
+    fake_window_close(glob);
     glob->magic = 0;
     FreeVec(glob);
 }
@@ -4411,20 +4414,241 @@ sp(const char *str)
 }
 #endif
 
+/*
+ * The hidden screen is shared by all sessions of all reterm processes. A
+ * window on the Workbench screen would block a reset of the Workbench (as
+ * done when changing Overscan or ScreenMode preferences): Intuition would
+ * ask the user to close the "Reterm" window.
+ *
+ * The screen is found through a named semaphore, which also serializes
+ * opening and closing the screen. A window may be closed by a reterm
+ * other than the one which opened it (when a detached program exits), so
+ * the semaphore and everything it points to is in public memory which is
+ * never freed: it must outlive the reterm which created it.
+ */
+#define HIDDEN_SCREEN_SEM "reterm.hidden_screen.1"
+
+typedef struct {
+    struct SignalSemaphore sem;
+    struct Screen         *screen;  // NULL when not open
+    char                   name[sizeof (HIDDEN_SCREEN_SEM)];
+    char                   title[8];
+} hidden_screen_t;
+
+static hidden_screen_t *hidden_screen = NULL;
+
+/* hidden_screen_get() finds or creates the shared hidden screen state */
+static hidden_screen_t *
+hidden_screen_get(void)
+{
+    hidden_screen_t *hs;
+
+    if (hidden_screen != NULL)
+        return (hidden_screen);
+
+    Forbid();
+    hs = (hidden_screen_t *) FindSemaphore((STRPTR) HIDDEN_SCREEN_SEM);
+    if (hs == NULL) {
+        hs = AllocVec(sizeof (*hs), MEMF_PUBLIC | MEMF_CLEAR);
+        if (hs != NULL) {
+            strcpy(hs->name, HIDDEN_SCREEN_SEM);
+            strcpy(hs->title, "Reterm");
+            hs->sem.ss_Link.ln_Name = hs->name;
+            hs->sem.ss_Link.ln_Pri  = 0;
+            AddSemaphore(&hs->sem);
+        }
+    }
+    Permit();
+    hidden_screen = hs;
+    return (hs);
+}
+
+/*
+ * hidden_screen_open() opens the hidden screen. It opens behind all
+ *                      others, without a title bar or gadgets, and is
+ *                      exclusive so it is never shown below a dragged
+ *                      screen. It is full size (but one bitplane) so that
+ *                      requesters a program opens on the console window's
+ *                      screen fit. Caller holds the semaphore.
+ */
+static struct Screen *
+hidden_screen_open(hidden_screen_t *hs)
+{
+    return (OpenScreenTags(NULL,
+                           SA_DisplayID, HIRES_KEY,
+                           SA_Width, STDSCREENWIDTH,
+                           SA_Height, STDSCREENHEIGHT,
+                           SA_Depth, 1,
+                           SA_Type, CUSTOMSCREEN,
+                           SA_Title, (ULONG) hs->title,
+                           SA_SysFont, 1,
+                           SA_Behind, TRUE,
+                           SA_Quiet, TRUE,
+                           SA_ShowTitle, FALSE,
+                           SA_Exclusive, TRUE,
+                           SA_Draggable, FALSE,
+                           SA_AutoScroll, FALSE,
+                           TAG_DONE));
+}
+
+/*
+ * hidden_screen_close_if_empty() closes the hidden screen if no windows
+ *                                remain on it. Windows other than reterm's
+ *                                (such as a requester a program opened on
+ *                                its console window's screen) also keep it
+ *                                open. Caller holds the semaphore.
+ */
+static void
+hidden_screen_close_if_empty(hidden_screen_t *hs)
+{
+    struct Screen *screen = hs->screen;
+    ULONG          ilock;
+    BOOL           empty;
+
+    if (screen == NULL)
+        return;
+    ilock = LockIBase(0);
+    empty = (screen->FirstWindow == NULL);
+    UnlockIBase(ilock);
+    if (empty && CloseScreen(screen))
+        hs->screen = NULL;
+}
+
+/*
+ * fake_window_close() closes the fake window, and the hidden screen if
+ *                     that was the last window on it.
+ */
+static void
+fake_window_close(glob_t *glob)
+{
+    struct Window   *window = glob->fake_window;
+    hidden_screen_t *hs;
+
+    if (window == NULL)
+        return;
+    glob->fake_window = NULL;
+    hs = hidden_screen_get();
+    if (hs == NULL) {
+        CloseWindow(window);  // Could only be on the Workbench screen
+        return;
+    }
+    ObtainSemaphore(&hs->sem);
+    if ((hs->screen != NULL) && (window->WScreen == hs->screen)) {
+        CloseWindow(window);
+        hidden_screen_close_if_empty(hs);
+    } else {
+        CloseWindow(window);  // Workbench screen (fallback)
+    }
+    ReleaseSemaphore(&hs->sem);
+}
+
+/*
+ * hidden_screen_poll() sends the hidden screen back behind all others if
+ *                      it has come to the front (such as by Left-Amiga-M
+ *                      screen cycling). Intuition gives no notice of
+ *                      screen depth changes, so reterm's main process
+ *                      calls this regularly; it checks at most every
+ *                      HIDDEN_SCREEN_POLL_TICKS. The hidden screen is
+ *                      exclusive, so while it is in front the display
+ *                      shows only it (blank) until the next check. It
+ *                      also closes the screen if no windows remain on it.
+ */
+#define HIDDEN_SCREEN_POLL_TICKS (TICKS_PER_SECOND / 2)  // 500 ms
+
+static void
+hidden_screen_poll(void)
+{
+    static struct DateStamp last_poll;
+    static BOOL             polled = FALSE;
+    struct IntuitionBase   *ibase = (struct IntuitionBase *) IntuitionBase;
+    hidden_screen_t        *hs = hidden_screen;  // Only if this reterm used it
+    struct Screen          *front;
+    ULONG                   ilock;
+
+    if ((hs == NULL) || (ibase == NULL))
+        return;
+    if (polled && (ticks_since(&last_poll) < HIDDEN_SCREEN_POLL_TICKS))
+        return;
+    DateStamp(&last_poll);
+    polled = TRUE;
+
+    /* Skip this check if a session is opening or closing the screen */
+    if (AttemptSemaphore(&hs->sem) == 0)
+        return;
+    if (hs->screen != NULL) {
+        ilock = LockIBase(0);
+        front = ibase->FirstScreen;
+        UnlockIBase(ilock);
+        if (front == hs->screen)
+            ScreenToBack(hs->screen);
+        /*
+         * A window which was not reterm's (such as a program's requester)
+         * may have kept the screen open when the last session closed.
+         */
+        hidden_screen_close_if_empty(hs);
+    }
+    ReleaseSemaphore(&hs->sem);
+}
+
+/*
+ * delay_poll() is Delay(), but keeps checking whether the hidden screen
+ *              has come to the front while waiting.
+ */
+static void
+delay_poll(LONG ticks)
+{
+    while (ticks > 0) {
+        LONG step = (ticks > HIDDEN_SCREEN_POLL_TICKS) ?
+                    HIDDEN_SCREEN_POLL_TICKS : ticks;
+        Delay(step);
+        ticks -= step;
+        hidden_screen_poll();
+    }
+}
+
+/* fake_window_open() opens a 1x1 backdrop window on the given screen */
+static struct Window *
+fake_window_open(glob_t *glob, struct Screen *screen)
+{
+    return (OpenWindowTags(NULL,
+                           (screen != NULL) ? WA_CustomScreen : TAG_IGNORE,
+                               (ULONG) screen,
+                           WA_Width, 1,
+                           WA_Height, 1,
+                           WA_Borderless, DOSTRUE,
+                           WA_Backdrop, DOSTRUE,
+                           WA_NoCareRefresh, DOSTRUE,
+                           WA_Title, (ULONG) glob->fake_title,
+                           TAG_DONE));
+}
+
+/*
+ * fake_window() returns the session's fake console window, opening it on
+ *               the hidden screen if needed. If the hidden screen can not
+ *               be opened, the window opens on the Workbench screen.
+ */
 static struct Window *
 fake_window(glob_t *glob)
 {
-    if (glob->fake_window == NULL) {
-        /* Open a zero-size window on the Workbench backdrop */
-        glob->fake_window = OpenWindowTags(NULL,
-                                           WA_Width, 1,
-                                           WA_Height, 1,
-                                           WA_Borderless, DOSTRUE,
-                                           WA_Backdrop, DOSTRUE,
-                                           WA_NoCareRefresh, DOSTRUE,
-                                           WA_Title, (ULONG) glob->fake_title,
-                                           TAG_DONE);
+    hidden_screen_t *hs;
+
+    if (glob->fake_window != NULL)
+        return (glob->fake_window);
+
+    hs = hidden_screen_get();
+    if (hs != NULL) {
+        ObtainSemaphore(&hs->sem);
+        if (hs->screen == NULL)
+            hs->screen = hidden_screen_open(hs);
+        if (hs->screen != NULL) {
+            glob->fake_window = fake_window_open(glob, hs->screen);
+            if (glob->fake_window == NULL)
+                hidden_screen_close_if_empty(hs);
+        }
+        ReleaseSemaphore(&hs->sem);
     }
+    if (glob->fake_window == NULL)
+        glob->fake_window = fake_window_open(glob, NULL);
     return (glob->fake_window);
 }
 
@@ -8306,8 +8530,8 @@ fail_exit:
      * editor may restore the window title when it exits), so the window
      * is left open and the glob is not freed.
      */
-    if ((glob->fake_window != NULL) && (glob->keep_for_app == FALSE))
-        CloseWindow(glob->fake_window);
+    if (glob->keep_for_app == FALSE)
+        fake_window_close(glob);
 
     if (glob->reader_close_FHs) {
         Close(glob->reader_IFH);
@@ -9190,7 +9414,7 @@ handle_capture:
     do {
         if ((daemon_count > 0) && (daemon_count <= current_count)) {
             /* All daemons in service */
-            Delay(5);
+            delay_poll(5);
             goto no_task_to_run;
         } else if (net_down) {
             /*
@@ -9199,7 +9423,7 @@ handle_capture:
              * OpenLibrary() is not used to check, as that would itself
              * start the network stack.
              */
-            Delay(50);
+            delay_poll(50);
             if (bsdsocket_in_memory() &&
                 tcp_listen_start(glob, &SocketBase, daemon_count, TRUE)) {
                 net_down = FALSE;
@@ -9229,10 +9453,11 @@ handle_capture:
 
                 FD_ZERO(&rdset);
                 FD_SET(master_sock, &rdset);
-                tv.tv_sec  = 1;
-                tv.tv_usec = 0;
+                tv.tv_sec  = 0;
+                tv.tv_usec = 500000;  // Also the hidden screen poll interval
                 rc = WaitSelect(master_sock + 1, &rdset, NULL, NULL, &tv,
                                 NULL);
+                hidden_screen_poll();
                 if ((rc > 0) && FD_ISSET(master_sock, &rdset))
                     break;  // Connection waiting
                 if (rc < 0) {
@@ -9244,7 +9469,7 @@ handle_capture:
                         warnx("WaitSelect failed: %d", error);
                         if (++accept_fail_count >= 10)
                             break;
-                        Delay(25);
+                        delay_poll(25);
                     }
                 }
                 current_count = handle_task_end(glob, FALSE, quiet);
@@ -9277,7 +9502,7 @@ handle_capture:
                  */
                 if (++accept_fail_count >= 10)
                     break;
-                Delay(25);
+                delay_poll(25);
                 goto no_task_to_run;
             }
             accept_fail_count = 0;
@@ -9325,13 +9550,14 @@ handle_capture:
                 open_warned = TRUE;
                 if (daemon_count == 0)
                     break;
-                Delay(50);  // Retry later
+                delay_poll(50);  // Retry later
                 goto no_task_to_run;
             }
         }
         if (handle_connection(glob, runner_cmd))
             break;
 no_task_to_run:
+        hidden_screen_poll();
         current_count = handle_task_end(glob, FALSE, quiet);
         if (!net_down && check_net_shutdown(glob, &SocketBase, daemon_count))
             net_down = TRUE;
@@ -9380,6 +9606,7 @@ no_task_to_run:
                       "break again to force reterm exit");
             }
         }
+        hidden_screen_poll();
         Delay(1);
     }
 
