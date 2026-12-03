@@ -136,9 +136,9 @@ static const char usage[] =
 #define ACTION_UNDISK_INFO 0x201   // Give back ACTION_DISK_INFO window pointer
 #endif
 
-extern struct Library *SysBase;
-extern struct Library *DOSBase;
-struct Library *IntuitionBase = NULL;
+extern struct ExecBase *SysBase;
+extern struct DosLibrary *DOSBase;
+struct IntuitionBase *IntuitionBase = NULL;
 struct GfxBase *GfxBase       = NULL;  // For gadget label recognition
 struct Library *LayersBase    = NULL;  // For gadget label recognition
 
@@ -511,7 +511,7 @@ get_con_unit(glob_t *glob)
 static BOOL
 is_valid_task(void *task)
 {
-    struct ExecBase *execbase = (struct ExecBase *) SysBase;
+    struct ExecBase *execbase = SysBase;
     struct Node *n;
 
     if (task == NULL)
@@ -651,6 +651,24 @@ port_is_abandoned(struct MsgPort *mp)
 }
 
 /*
+ * fh_is_abandoned() returns TRUE if the handler behind a file handle is a
+ *                   console port which no task serves any more. A packet
+ *                   sent to it would never be replied, so a synchronous
+ *                   call (SetMode, Write, Close) on the handle would hang.
+ */
+static BOOL
+fh_is_abandoned(BPTR fh)
+{
+    struct FileHandle *f = BADDR(fh);
+    BOOL rc;
+
+    Forbid();
+    rc = (f != NULL) && port_is_abandoned(f->fh_Type);
+    Permit();
+    return (rc);
+}
+
+/*
  * task_is_suspended() returns TRUE if the task is waiting for no signals,
  *                     which is the state of a task which crashed and was
  *                     suspended at the "Software Failure" requester.
@@ -737,8 +755,8 @@ port_users(struct MsgPort *port, BOOL count_suspended, LONG *handles)
     int          users = 0;
     int          list;
 
-    lists[0] = &((struct ExecBase *) SysBase)->TaskWait;
-    lists[1] = &((struct ExecBase *) SysBase)->TaskReady;
+    lists[0] = &SysBase->TaskWait;
+    lists[1] = &SysBase->TaskReady;
     if (handles != NULL)
         *handles = 0;
     for (list = 0; list < 2; list++) {
@@ -819,8 +837,8 @@ list_abandoned_ports(void)
         warnx("Out of memory");
         return;
     }
-    lists[0] = &((struct ExecBase *) SysBase)->TaskWait;
-    lists[1] = &((struct ExecBase *) SysBase)->TaskReady;
+    lists[0] = &SysBase->TaskWait;
+    lists[1] = &SysBase->TaskReady;
 
     Forbid();
     for (list = 0; list < 2; list++) {
@@ -960,8 +978,8 @@ report_detach(glob_t *glob)
     int             list;
 
     name[0]  = '\0';
-    lists[0] = &((struct ExecBase *) SysBase)->TaskWait;
-    lists[1] = &((struct ExecBase *) SysBase)->TaskReady;
+    lists[0] = &SysBase->TaskWait;
+    lists[1] = &SysBase->TaskReady;
     Forbid();
     for (list = 0; (list < 2) && (cli_num == 0); list++) {
         for (node = lists[list]->lh_Head; node->ln_Succ != NULL;
@@ -1865,7 +1883,7 @@ window_options(struct Window *window, int want, wk_opt_t *opt)
 static struct Window *
 wk_find_window(glob_t *glob, struct Task *task, int *passp, int *countp)
 {
-    struct IntuitionBase *ibase = (struct IntuitionBase *) IntuitionBase;
+    struct IntuitionBase *ibase = IntuitionBase;
     struct Screen        *screen;
     struct Window        *window;
     struct Window        *found = NULL;
@@ -1909,7 +1927,7 @@ wk_find_window(glob_t *glob, struct Task *task, int *passp, int *countp)
 static BOOL
 wk_window_open(struct Window *target)
 {
-    struct IntuitionBase *ibase = (struct IntuitionBase *) IntuitionBase;
+    struct IntuitionBase *ibase = IntuitionBase;
     struct Screen        *screen;
     struct Window        *window;
 
@@ -3733,7 +3751,8 @@ append_to_app_input(glob_t *glob, const UBYTE *buf, size_t len)
 {
     LONG space = procbuf_space(glob);
     if (len > space) {
-        warnx("BUG: Append %d bytes, but only space for %d", len, space);
+        warnx("BUG: Append %lu bytes, but only space for %ld",
+              (unsigned long) len, (long) space);
         len = space;
     }
     while (len--) {
@@ -4131,8 +4150,8 @@ no_trans:
                     xterm_console_emit(glob, STR_ESC "[18t", 5);
                 }
             }
-            DPRINT2("set raw events %.*s = %x", len, buf,
-                    glob->amiga_console_eventmask);
+            DPRINT2("set raw events %.*s = %lx", len, buf,
+                    (unsigned long) glob->amiga_console_eventmask);
             return;
         }
         case '}': {  /* CSI Pn } - Reset Raw Events */
@@ -4143,8 +4162,8 @@ no_trans:
                     tcur++;
                 glob->amiga_console_eventmask &= ~(1U << num);
             }
-            DPRINT2("reset raw events %.*s = %x", len, buf,
-                    glob->amiga_console_eventmask);
+            DPRINT2("reset raw events %.*s = %lx", len, buf,
+                    (unsigned long) glob->amiga_console_eventmask);
             return;
         }
     }
@@ -4369,8 +4388,8 @@ abort_read_queue(glob_t *glob, BOOL do_packet_reply)
             struct timerequest *t_req = (struct timerequest *) Pkt->dp_Res2;
             if (t_req != NULL) {
                 if (glob->reader_timer_pending == 0) {
-                    warnx("BUG: t_req with no timer outstanding: %x",
-                          Pkt->dp_Res2);
+                    warnx("BUG: t_req with no timer outstanding: %lx",
+                          (long) Pkt->dp_Res2);
                 } else {
                     /* Cancel pending timer */
                     timer_cancel(t_req);
@@ -4387,7 +4406,7 @@ abort_read_queue(glob_t *glob, BOOL do_packet_reply)
              * complete. It's best to not reply, as the message port
              * may have been deleted.
              */
-            warnx("Unknown read queue pkt %d", Pkt->dp_Type);
+            warnx("Unknown read queue pkt %ld", (long) Pkt->dp_Type);
             do_packet_reply = FALSE;
         }
         if (Pkt->dp_Type != ACTION_WAIT_CHAR)
@@ -4560,7 +4579,7 @@ hidden_screen_poll(void)
 {
     static struct DateStamp last_poll;
     static BOOL             polled = FALSE;
-    struct IntuitionBase   *ibase = (struct IntuitionBase *) IntuitionBase;
+    struct IntuitionBase   *ibase = IntuitionBase;
     hidden_screen_t        *hs = hidden_screen;  // Only if this reterm used it
     struct Screen          *front;
     ULONG                   ilock;
@@ -4734,7 +4753,7 @@ process_pkt:
                 DPRINT1("FIND%s",
                     (action == ACTION_FINDINPUT)  ? "INPUT" :
                     (action == ACTION_FINDOUTPUT) ? "OUTPUT" : "UPDATE");
-                DPRINT2("Open(FH=%x, %s, \"%.80s\")", Pkt->dp_Arg1,
+                DPRINT2("Open(FH=%lx, %s, \"%.80s\")", (long) Pkt->dp_Arg1,
                     (action == ACTION_FINDINPUT)  ? "MODE_OLDFILE" :
                     (action == ACTION_FINDOUTPUT) ? "MODE_NEWFILE" :
                     "MODE_READWRITE",
@@ -4778,9 +4797,9 @@ process_pkt:
                 glob->child_wtask_mp = Pkt->dp_Port;
 #ifdef DEBUG
                 if (glob->debug_mode == 2) {
-                    DPRINT("Write(ARG=%x, %x, %x, %x)",
-                           Pkt->dp_Arg1, Pkt->dp_Arg2,
-                           Pkt->dp_Arg3, Pkt->dp_Arg4);
+                    DPRINT("Write(ARG=%lx, %lx, %lx, %lx)",
+                           (long) Pkt->dp_Arg1, (long) Pkt->dp_Arg2,
+                           (long) Pkt->dp_Arg3, (long) Pkt->dp_Arg4);
                     debug_print_sequence(" ", (char *) Pkt->dp_Arg2,
                                          (int) Pkt->dp_Arg3, FALSE);
                 }
@@ -4808,8 +4827,9 @@ process_pkt:
             case ACTION_READ:
                 DPRINT1("READ");
                 glob->child_rtask_mp = Pkt->dp_Port;
-                DPRINT2("Read(ARG=%x, buf=%x, num=%x)",
-                        Pkt->dp_Arg1, Pkt->dp_Arg2, Pkt->dp_Arg3);
+                DPRINT2("Read(ARG=%lx, buf=%lx, num=%lx)",
+                        (long) Pkt->dp_Arg1, (long) Pkt->dp_Arg2,
+                        (long) Pkt->dp_Arg3);
                 if (glob->stopping) {
                     Res1 = -1;
                     break;
@@ -4822,8 +4842,8 @@ process_pkt:
             case ACTION_WAIT_CHAR: {
                 LONG usecs = Pkt->dp_Arg1;
 
-                DPRINT1("WAIT_CHAR %d", usecs);
-                DPRINT2("WaitChar(ARG=%d)", usecs);
+                DPRINT1("WAIT_CHAR %ld", (long) usecs);
+                DPRINT2("WaitChar(ARG=%ld)", (long) usecs);
                 if (glob->stopping) {
                     /*
                      * Report input "available" so that an application
@@ -4861,8 +4881,8 @@ process_pkt:
                 ULONG prev_signal_mp = (ULONG) glob->child_stask_mp;
 
                 DPRINT1("CHANGE_SIGNAL");
-                DPRINT2("ChangeSignal(ARG=%x, MP=%x)",
-                        Pkt->dp_Arg1, Pkt->dp_Arg2);
+                DPRINT2("ChangeSignal(ARG=%lx, MP=%lx)",
+                        (long) Pkt->dp_Arg1, (long) Pkt->dp_Arg2);
                 if (glob->stopping)
                     break;
 
@@ -4904,7 +4924,7 @@ process_pkt:
                 Res1 = DOSTRUE;
                 break;
             case ACTION_SCREEN_MODE:
-                DPRINT1("SCREEN_MODE %d", Pkt->dp_Arg1);
+                DPRINT1("SCREEN_MODE %ld", (long) Pkt->dp_Arg1);
                 DPRINT2("ScreenMode(%s)", Pkt->dp_Arg1 ? "Raw" : "Cooked");
                 if (glob->stopping)
                     break;
@@ -4938,7 +4958,7 @@ process_pkt:
                 break;
 
             case ACTION_DIE:  // Attempt to terminate application and shut down
-                DPRINT2("Die(ARG=%x)", Pkt->dp_Arg1);
+                DPRINT2("Die(ARG=%lx)", (long) Pkt->dp_Arg1);
                 glob->stopping = TRUE;
                 warnx("**Aborting reterm due to ACTION_DIE**");
                 Res1 = DOSTRUE;
@@ -4946,7 +4966,7 @@ process_pkt:
 
             case ACTION_END:
                 DPRINT1("END");
-                DPRINT2("End(ARG=%x)", Pkt->dp_Arg1);
+                DPRINT2("End(ARG=%lx)", (long) Pkt->dp_Arg1);
                 if (glob->child_rtask_mp == Pkt->dp_Port)
                     glob->child_rtask_mp = NULL;
                 if (glob->child_wtask_mp == Pkt->dp_Port)
@@ -4977,8 +4997,8 @@ process_pkt:
 
             case ACTION_SEEK:
                 DPRINT1("SEEK");
-                DPRINT2("Seek(ARG=%x, Pos=%x, %s)",
-                        Pkt->dp_Arg1, Pkt->dp_Arg2,
+                DPRINT2("Seek(ARG=%lx, Pos=%lx, %s)",
+                        (long) Pkt->dp_Arg1, (long) Pkt->dp_Arg2,
                         (Pkt->dp_Arg3 == OFFSET_BEGINNING) ? "BEGIN" :
                         (Pkt->dp_Arg3 == OFFSET_END) ? "END" : "CURRENT");
                 Res1 = -1;  /* Indicate error */
@@ -4991,7 +5011,7 @@ process_pkt:
                 break;
 
             default:
-                warnx("Unknown DOS Packet %d", action);
+                warnx("Unknown DOS Packet %ld", (long) action);
                 /* FALLTHROUGH */
             case ACTION_EXAMINE_FH:
             case ACTION_IS_FILESYSTEM:
@@ -5242,7 +5262,7 @@ tab_completion_show_names(glob_t *glob)
                 xterm_console_emit(glob, "\r\n", 2);
             } else if (glob->support_xterm == FALSE) {
                 /* Scroll up, cursor up, insert blank line */
-                UBYTE tbuf[16];
+                UBYTE tbuf[24];
                 sprintf(tbuf, STR_CSI "%dH" // Return to original row
                               STR_ESC "[S"  // Scroll up
                               STR_ESC "[A"  // Cursor up
@@ -5564,7 +5584,8 @@ tab_completion_get_commands(glob_t *glob)
 
     cli = (struct CommandLineInterface *) BADDR(child->pr_CLI);
     if (cli == NULL) {
-        warnx("Could not get CLI pointer of task %d", child->pr_TaskNum);
+        warnx("Could not get CLI pointer of task %ld",
+              (long) child->pr_TaskNum);
         goto skip_path;
     }
 
@@ -5623,7 +5644,8 @@ tab_completion_get_files(glob_t *glob)
     Permit();
 
     if (lock == 0) {
-        warnx("Could not get current dir of process %d", child->pr_TaskNum);
+        warnx("Could not get current dir of process %ld",
+              (long) child->pr_TaskNum);
         return;
     }
 
@@ -5848,13 +5870,13 @@ tab_completion_initiate(glob_t *glob, int direction)
         if (glob->tab_comp_epos > glob->cmdline_pos) {
             /* Move back to cursor position */
             xterm_console_emit(glob, tbuf,
-                    sprintf(tbuf, STR_ESC "[%uD",
-                            glob->tab_comp_epos - glob->cmdline_pos));
+                    sprintf(tbuf, STR_ESC "[%luD",
+                            (unsigned long) (glob->tab_comp_epos - glob->cmdline_pos)));
         } else if (glob->tab_comp_epos < glob->cmdline_pos) {
             /* Move forward to cursor position */
             xterm_console_emit(glob, tbuf,
-                    sprintf(tbuf, STR_ESC "[%uC",
-                            glob->cmdline_pos - glob->tab_comp_epos));
+                    sprintf(tbuf, STR_ESC "[%luC",
+                            (unsigned long) (glob->cmdline_pos - glob->tab_comp_epos)));
         }
     }
 
@@ -5891,8 +5913,8 @@ tab_completion_handle(glob_t *glob)
 static ULONG
 conv_int(char *str, char **nstr)
 {
-    ULONG num = 0;
-    int   pos = 0;
+    int num = 0;
+    int pos = 0;
     sscanf(str, "%i%*[ ]%n", &num, &pos);
     if (nstr != NULL)
         *nstr = str + pos;
@@ -6272,7 +6294,7 @@ history_show(glob_t *glob)
     /* Display each line from history */
     do {
         if (*ptr != '\0') {
-            char tbuf[8];
+            char tbuf[16];
             if (!glob->no_cooked_esc_sequences) {
                 /* Save cursor pos, scroll up, cursor up, insert blank line */
                 xterm_console_emit(glob, STR_ESC "7" STR_ESC "[S"
@@ -6590,9 +6612,10 @@ xterm_cook_app_input(glob_t *glob, UBYTE cmd)
                 xterm_console_emit_rep(glob, '\b', glob->cmdline_pos);
             } else {
                 /* Use cursor left */
-                UBYTE tbuf[8];
+                UBYTE tbuf[16];
                 xterm_console_emit(glob, tbuf,
-                        sprintf(tbuf, STR_ESC "[%uD", glob->cmdline_pos));
+                        sprintf(tbuf, STR_ESC "[%luD",
+                                (unsigned long) glob->cmdline_pos));
             }
             glob->cmdline_pos = 0;
             break;
@@ -6631,7 +6654,7 @@ xterm_cook_app_input(glob_t *glob, UBYTE cmd)
                                         num);
             } else {
                 /* Use cursor right */
-                UBYTE tbuf[8];
+                UBYTE tbuf[16];
                 xterm_console_emit(glob, tbuf,
                         sprintf(tbuf, STR_ESC "[%dC", num));
             }
@@ -6713,9 +6736,10 @@ update_input_line:
                 xterm_console_emit_rep(glob, '\b', glob->cmdline_pos);
             } else {
                 /* Use cursor left to get to start of line */
-                UBYTE tbuf[8];
+                UBYTE tbuf[16];
                 xterm_console_emit(glob, tbuf,
-                        sprintf(tbuf, STR_ESC "[%uD", glob->cmdline_pos));
+                        sprintf(tbuf, STR_ESC "[%luD",
+                                (unsigned long) glob->cmdline_pos));
             }
 
             xterm_console_emit_text(glob, glob->cmdline, num);  // Emit new line
@@ -6757,11 +6781,12 @@ update_input_line:
                                                    glob->cmdline_pos + 1);
             } else {
                 /* Use cursor left */
-                UBYTE tbuf[16];
+                UBYTE tbuf[24];
                 int left;
                 if (glob->cmdline_pos > 0)
                     xterm_console_emit(glob, tbuf,
-                            sprintf(tbuf, STR_ESC "[%uD", glob->cmdline_pos));
+                            sprintf(tbuf, STR_ESC "[%luD",
+                                (unsigned long) glob->cmdline_pos));
                 xterm_console_emit_text(glob, glob->cmdline, glob->cmdline_len);
 
                 left = glob->cmdline_len - glob->cmdline_pos;
@@ -6772,8 +6797,9 @@ update_input_line:
                 } else {
                     /* Erase to end of line and then cursor left */
                     xterm_console_emit(glob, tbuf,
-                            sprintf(tbuf, STR_ESC "[K" STR_ESC "[%uD",
-                                    glob->cmdline_len - glob->cmdline_pos));
+                            sprintf(tbuf, STR_ESC "[K" STR_ESC "[%luD",
+                                    (unsigned long)
+                                    (glob->cmdline_len - glob->cmdline_pos)));
                 }
             }
             break;
@@ -6843,14 +6869,14 @@ update_input_line:
                 xterm_console_emit_rep(glob, '\b', glob->cmdline_len);
             } else {
                 /* Use cursor left and erase to end of line */
-                UBYTE tbuf[16];
+                UBYTE tbuf[24];
                 if (glob->cmdline_pos == 0) {
                     /* ESC [ 0 D would move the cursor left one */
                     xterm_console_emit(glob, STR_ESC "[K", 3);
                 } else {
                     xterm_console_emit(glob, tbuf,
-                            sprintf(tbuf, STR_ESC "[%uD" STR_ESC "[K",
-                                    glob->cmdline_pos));
+                            sprintf(tbuf, STR_ESC "[%luD" STR_ESC "[K",
+                                    (unsigned long) glob->cmdline_pos));
                 }
             }
             glob->cmdline_len = 0;
@@ -6899,7 +6925,7 @@ update_input_line:
                 xterm_console_emit_rep(glob, '\b', diff);
             } else {
                 /* Use cursor left */
-                UBYTE tbuf[8];
+                UBYTE tbuf[16];
                 xterm_console_emit(glob, tbuf,
                         sprintf(tbuf, STR_ESC "[%dD", diff));
             }
@@ -6934,7 +6960,7 @@ update_input_line:
                                         diff);
             } else {
                 /* Use cursor right */
-                UBYTE tbuf[8];
+                UBYTE tbuf[16];
                 xterm_console_emit(glob, tbuf,
                         sprintf(tbuf, STR_ESC "[%dC", diff));
             }
@@ -7747,8 +7773,8 @@ reader_schedule_timer_request(glob_t *glob, struct Message *Msg,
 
     SetSignal(0, glob->reader_timer_signal);  // Clear previous signal, if set
 
-    DPRINT2("SchedWait %d (outstanding=%d)",
-            usecs, glob->reader_timer_pending);
+    DPRINT2("SchedWait %ld (outstanding=%ld)",
+            (long) usecs, (long) glob->reader_timer_pending);
     t_req = CreateIORequest(timer_mp, sizeof (struct timerequest));
     if (t_req == NULL) {
         warnx("CreateIORequest failed");
@@ -7814,8 +7840,8 @@ reader_handle_app_reads(glob_t *glob)
 
             if (t_req != NULL) {
                 if (glob->reader_timer_pending == 0) {
-                    warnx("BUG: t_req with no timer outstanding: %x",
-                          Pkt->dp_Res2);
+                    warnx("BUG: t_req with no timer outstanding: %lx",
+                          (long) Pkt->dp_Res2);
                 } else {
                     timer_cancel(t_req);
                     glob->reader_timer_pending--;
@@ -7835,7 +7861,7 @@ reply_message:
                 glob->got_zero_read_count--;
                 Pkt->dp_Res1 = 0;
                 Pkt->dp_Res2 = 0;
-                DPRINT(" Done_READ(len=%d)=0\n", Pkt->dp_Arg3);
+                DPRINT(" Done_READ(len=%ld)=0\n", (long) Pkt->dp_Arg3);
                 goto reply_message;
             }
             len = reader_consume(glob, (UBYTE *) Pkt->dp_Arg2, Pkt->dp_Arg3);
@@ -7844,10 +7870,11 @@ reply_message:
 
             Pkt->dp_Res1 = len;
             Pkt->dp_Res2 = 0;
-            DPRINT(" Done_READ(len=%d)=%d\n", Pkt->dp_Arg3, len);
+            DPRINT(" Done_READ(len=%ld)=%ld\n", (long) Pkt->dp_Arg3,
+                   (long) len);
             goto reply_message;
         } else {
-            warnx("BUG: Unknown read pkt %d", Pkt->dp_Type);
+            warnx("BUG: Unknown read pkt %ld", (long) Pkt->dp_Type);
             Pkt->dp_Res1 = DOSFALSE;
             Pkt->dp_Res2 = ERROR_ACTION_NOT_KNOWN;
             goto reply_message;
@@ -7920,7 +7947,7 @@ do_WaitSelect(glob_t *glob, ULONG all_sigmask)
     if (rc < 0) {
         LONG error = Errno();
         if (error != EINTR) {
-            warnx("WaitSelect failed: %d", error);
+            warnx("WaitSelect failed: %ld", (long) error);
             glob->stopping = TRUE;
         }
     } else if ((rc > 0) && FD_ISSET(sock, &rdset)) {
@@ -8092,9 +8119,9 @@ reader_thread(register char *arg, register long len)
             LONG one = 1;
             if (setsockopt(glob->tcp_socket_reader, SOL_SOCKET, SO_KEEPALIVE,
                            &one, sizeof (one)) < 0)
-                warnx("setsockopt(SO_KEEPALIVE) failed: %d", Errno());
+                warnx("setsockopt(SO_KEEPALIVE) failed: %ld", (long) Errno());
             if (IoctlSocket(glob->tcp_socket_reader, FIONBIO, &one) < 0)
-                warnx("ioctl(FIONBIO) failed: %d", Errno());
+                warnx("ioctl(FIONBIO) failed: %ld", (long) Errno());
         }
         tcp_read_sigbit = AllocSignal(-1);
         if (tcp_read_sigbit < 0)
@@ -8323,8 +8350,8 @@ break;
         /* Detaching: the application did not act on the break; withdraw it */
         unsignal_child(glob, SIGBREAKF_CTRL_C | SIGBREAKF_CTRL_D);
     }
-    DPRINT1("reader stop: open_count=%d runner=%d waited=%d",
-            glob->open_count, glob->runner_thread_alive, stop_count);
+    DPRINT1("reader stop: open_count=%ld runner=%d waited=%d",
+            (long) glob->open_count, glob->runner_thread_alive, stop_count);
     glob->child_process_alive = FALSE;
 
     /*
@@ -8347,8 +8374,12 @@ break;
                  */
                 send_Paste(glob->reader_IFH, "\n", 1);
 
-                /* AmigaOS 3.1 "CON:" sometimes gets stuck; the below helps */
-                xterm_console_emit(glob, "", 0);
+                /*
+                 * AmigaOS 3.1 "CON:" sometimes gets stuck; the below helps.
+                 * Not to an abandoned console: the Write would hang.
+                 */
+                if (!fh_is_abandoned(glob->reader_OFH))
+                    xterm_console_emit(glob, "", 0);
             } else if (count == 20) {
                 /*
                  * ViNCEd documentation suggests ACTION_ABORT may be used to
@@ -8398,8 +8429,14 @@ fail_exit:
         while (glob->runner_thread_alive)
             Delay(1);
     }
-    if (glob->reader_IFH != 0)
-        SetMode(glob->reader_IFH, FALSE);  // Input back to cooked mode
+    /*
+     * Input back to cooked mode, unless the console was abandoned (for
+     * example, this reterm ran under a telnet session which disconnected).
+     * Nothing serves that port, so SetMode() would never return; a session
+     * which reattaches the console sets its own mode.
+     */
+    if ((glob->reader_IFH != 0) && !fh_is_abandoned(glob->reader_IFH))
+        SetMode(glob->reader_IFH, FALSE);
 //  xterm_console_emit(glob, "\r\n", 2);
 
     if (SocketBase != NULL) {
@@ -9013,12 +9050,14 @@ tcp_listen_start(glob_t *glob, struct Library **sbp, int listen_count,
 
     if (bind(master_sock, (struct sockaddr *) &addr, sizeof (addr)) < 0) {
         if (!quiet)
-            warnx("bind to port %d failed: %d", glob->tcp_port, Errno());
+            warnx("bind to port %d failed: %ld", glob->tcp_port,
+                  (long) Errno());
         return (FALSE);
     }
     if (listen(master_sock, listen_count) < 0) {
         if (!quiet)
-            warnx("listen on port %d failed: %d", glob->tcp_port, Errno());
+            warnx("listen on port %d failed: %ld", glob->tcp_port,
+                  (long) Errno());
         return (FALSE);
     }
     return (TRUE);
@@ -9055,7 +9094,7 @@ bsdsocket_in_memory(void)
     struct Node *node;
 
     Forbid();
-    node = FindName(&((struct ExecBase *) SysBase)->LibList,
+    node = FindName(&SysBase->LibList,
                     "bsdsocket.library");
     Permit();
     return (node != NULL);
@@ -9171,7 +9210,8 @@ main(int argc, char *argv[])
 // XXX: (argc == 0) means this program was started by WorkBench
 
     if (IntuitionBase == NULL) {
-        IntuitionBase = OpenLibrary("intuition.library", 0);
+        IntuitionBase = (struct IntuitionBase *)
+                        OpenLibrary("intuition.library", 0);
         if (IntuitionBase == NULL) {
             err(EXIT_FAILURE, "Failed to open %s", "intuition.library");
         }
@@ -9466,7 +9506,7 @@ handle_capture:
                         /* The socket library consumed the break; restore */
                         SetSignal(SIGBREAKF_CTRL_C, SIGBREAKF_CTRL_C);
                     } else {
-                        warnx("WaitSelect failed: %d", error);
+                        warnx("WaitSelect failed: %ld", (long) error);
                         if (++accept_fail_count >= 10)
                             break;
                         delay_poll(25);
@@ -9494,7 +9534,7 @@ handle_capture:
                     SetSignal(SIGBREAKF_CTRL_C, SIGBREAKF_CTRL_C);
                     goto no_task_to_run;
                 }
-                warnx("socket accept failed: %d", error);
+                warnx("socket accept failed: %ld", (long) error);
                 /*
                  * Repeated failure stops reterm. Other failures (such as a
                  * client which reset the connection before it was
@@ -9627,7 +9667,7 @@ fail_exit:
     unclaim_abandoned_port(glob);
     glob_free(glob);
     if (IntuitionBase != NULL) {
-        CloseLibrary(IntuitionBase);
+        CloseLibrary((struct Library *) IntuitionBase);
         IntuitionBase = NULL;
     }
     if (LayersBase != NULL) {

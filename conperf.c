@@ -15,8 +15,8 @@ static const char usage[] =
     "\t-v  display program version\n"
     "\t-h  help\n";
 
-extern struct Library *SysBase;
-extern struct Library *DOSBase;
+extern struct ExecBase *SysBase;
+extern struct DosLibrary *DOSBase;
 BOOL __check_abort_enabled = 0;
 
 BOOL verbose = FALSE;
@@ -74,11 +74,11 @@ test_window_bounds_report(int maxcount)
             const char *extradigit2 = (inbuf[11] == ' ') ? " xx" : "";
             int pos;
             printf("Window Bounds Report\n"
-                   "Unexpected response len=%d at count=%d of %d\n"
+                   "Unexpected response len=%ld at count=%d of %d\n"
                    "           CSI 1  ;  1  ;  Pr    ;  Pc   SPACE r\n"
                    "should be: 9b 31 3b 31 3b xx xx%s 3b xx xx%s 20 72\n"
                    "received: ",
-                   len, count, maxcount, extradigit1, extradigit2);
+                   (long) len, count, maxcount, extradigit1, extradigit2);
             if (len == 0) {
                 printf("Nothing");
             } else {
@@ -116,11 +116,11 @@ test_device_status_report(int maxcount)
             const char *extradigit = (inbuf[3] == ';') ? " xx" : "";
             int pos;
             printf("Device Status Report (Cursor Position)\n"
-                   "Unexpected response len=%d at count=%d of %d\n"
+                   "Unexpected response len=%ld at count=%d of %d\n"
                    "           CSI   Pr    ;  Pc      R\n"
                    "should be: 9b xx%s 3b 31 48\n"
                    "received: ",
-                   len, count, maxcount, extradigit);
+                   (long) len, count, maxcount, extradigit);
             if (len == 0) {
                 printf("Nothing");
             } else {
@@ -205,10 +205,10 @@ static void
 printstamp(struct DateStamp *ds)
 {
     if (ds->ds_Days != 0)
-        printf(" %d Days", ds->ds_Days);
+        printf(" %ld Days", (long) ds->ds_Days);
     if (ds->ds_Minute != 0)
-        printf(" %d Minutes", ds->ds_Minute);
-    printf(" %d ticks", ds->ds_Tick);
+        printf(" %ld Minutes", (long) ds->ds_Minute);
+    printf(" %ld ticks", (long) ds->ds_Tick);
 }
 
 /* converts a timestamp to milliseconds */
